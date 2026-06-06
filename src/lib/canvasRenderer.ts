@@ -54,6 +54,7 @@ export type SceneOptions = {
   overlays: OverlayStyle
   quality?: RenderQuality
   relief: ReliefStyle
+  transparentWater?: boolean
   view: ViewState
   water: WaterStyle
 }
@@ -72,6 +73,11 @@ let reusableOverlay: HTMLCanvasElement | null = null
 const landMaskCache = new Map<string, HTMLCanvasElement>()
 const coastMaskCache = new Map<string, HTMLCanvasElement>()
 const overlayCache = new Map<string, HTMLCanvasElement>()
+const worldLandMaskCache = new Map<string, HTMLCanvasElement>()
+const worldPreviewMaskCache = new Map<string, HTMLCanvasElement>()
+
+const MIN_MASK_WIDTH = 2048
+const MAX_MASK_WIDTH = 8192
 
 function rememberCanvas(cache: Map<string, HTMLCanvasElement>, key: string, canvas: HTMLCanvasElement, maxItems = 10) {
   cache.set(key, canvas)
@@ -216,30 +222,6 @@ function getMapProjection(
   }
 }
 
-function fillGeo(
-  ctx: CanvasRenderingContext2D,
-  canvas: Size,
-  image: HTMLImageElement,
-  view: ViewState,
-  geo: GeoPermissibleObjects,
-  frame?: Rect,
-) {
-  const transform = getImageTransform(canvas, image, view, frame)
-
-  getRepeatOffsets(canvas, transform).forEach((repeatOffsetX) => {
-    const { path, projectedY, yScale } = getMapProjection(canvas, image, view, frame, repeatOffsetX)
-
-    ctx.save()
-    ctx.translate(0, transform.y)
-    ctx.scale(1, yScale)
-    ctx.translate(0, -projectedY)
-    ctx.beginPath()
-    path.context(ctx)(geo)
-    ctx.fill()
-    ctx.restore()
-  })
-}
-
 function strokeGeo(
   ctx: CanvasRenderingContext2D,
   canvas: Size,
@@ -266,35 +248,10 @@ function strokeGeo(
   })
 }
 
-function selectLakePath(options: SceneOptions, canvas: Size) {
-  const pixelCount = canvas.width * canvas.height
-  const useDetail =
-    options.quality === 'export' ||
-    (options.quality !== 'preview' && (options.view.zoom >= 1.35 || pixelCount >= 2_500_000))
-
-  return useDetail && options.lakePaths.detail
+function selectLakePath(options: SceneOptions) {
+  return options.quality !== 'preview' && options.lakePaths.detail
     ? { id: 'detail', path: options.lakePaths.detail }
     : { id: 'preview', path: options.lakePaths.preview }
-}
-
-function fillMapPath(
-  ctx: CanvasRenderingContext2D,
-  canvas: Size,
-  image: HTMLImageElement,
-  view: ViewState,
-  path: Path2D,
-  fillRule: CanvasFillRule,
-  frame?: Rect,
-) {
-  const transform = getImageTransform(canvas, image, view, frame)
-
-  getRepeatOffsets(canvas, transform).forEach((repeatOffsetX) => {
-    ctx.save()
-    ctx.translate(transform.x + repeatOffsetX, transform.y)
-    ctx.scale(transform.drawWidth, transform.drawHeight)
-    ctx.fill(path, fillRule)
-    ctx.restore()
-  })
 }
 
 function strokeMapPath(
@@ -338,8 +295,43 @@ function drawBaseImage(ctx: CanvasRenderingContext2D, options: SceneOptions, can
   ctx.restore()
 }
 
+function drawTransformedCanvas(
+  ctx: CanvasRenderingContext2D,
+  canvas: Size,
+  image: HTMLImageElement,
+  view: ViewState,
+  source: HTMLCanvasElement,
+  frame?: Rect,
+) {
+  const transform = getImageTransform(canvas, image, view, frame)
+
+  getRepeatOffsets(canvas, transform).forEach((repeatOffsetX) => {
+    ctx.drawImage(
+      source,
+      transform.x + repeatOffsetX,
+      transform.y,
+      transform.drawWidth,
+      transform.drawHeight,
+    )
+  })
+}
+
 function drawMapBackdrop(ctx: CanvasRenderingContext2D, options: SceneOptions, canvas: Size) {
-  ctx.fillStyle = options.water.color
+  if (options.transparentWater) {
+    return
+  }
+
+  const base = [12, 17, 18]
+  const color = [
+    Number.parseInt(options.water.color.slice(1, 3), 16),
+    Number.parseInt(options.water.color.slice(3, 5), 16),
+    Number.parseInt(options.water.color.slice(5, 7), 16),
+  ]
+  const tint = Math.min(Math.max(options.water.opacity, 0), 1)
+  const mixed = base.map((channel, index) =>
+    Math.round(channel + ((color[index] ?? channel) - channel) * tint),
+  )
+  ctx.fillStyle = `rgb(${mixed.join(' ')})`
   ctx.fillRect(0, 0, canvas.width, canvas.height)
 }
 
@@ -375,9 +367,96 @@ function drawLandOnly(ctx: CanvasRenderingContext2D, options: SceneOptions, canv
   ctx.globalCompositeOperation = 'source-over'
 }
 
+function getWorldMaskSize(canvas: Size) {
+  const width = Math.min(
+    MAX_MASK_WIDTH,
+    Math.max(MIN_MASK_WIDTH, Math.round(canvas.width)),
+  )
+  return {
+    height: Math.max(1, Math.round(width * (canvas.height / Math.max(canvas.width, 1)))),
+    width,
+  }
+}
+
+function getWorldLandMask(
+  options: SceneOptions,
+  lakeSelection: ReturnType<typeof selectLakePath>,
+  canvas: Size,
+) {
+  const maskSize = getWorldMaskSize(canvas)
+  const key = `world:land-v2:${lakeSelection.id}:${maskSize.width}x${maskSize.height}`
+  const cached = worldLandMaskCache.get(key)
+
+  if (cached) {
+    return cached
+  }
+
+  const mask = createSizedCanvas(maskSize)
+  const maskCtx = mask.getContext('2d')
+  if (!maskCtx) {
+    throw new Error('World mask canvas could not be created')
+  }
+
+  const projection = geoEquirectangular()
+    .scale(maskSize.width / (2 * Math.PI))
+    .translate([maskSize.width / 2, maskSize.height / 2])
+    .precision(0.1)
+
+  maskCtx.fillStyle = '#fff'
+  maskCtx.fillRect(0, 0, maskSize.width, maskSize.height)
+  maskCtx.globalCompositeOperation = 'destination-out'
+  maskCtx.beginPath()
+  geoPath(projection).context(maskCtx)(options.landGeo)
+  maskCtx.fill('evenodd')
+  maskCtx.save()
+  maskCtx.scale(maskSize.width, maskSize.height)
+  maskCtx.fill(lakeSelection.path, 'evenodd')
+  maskCtx.restore()
+  maskCtx.globalCompositeOperation = 'source-over'
+  worldLandMaskCache.set(key, mask)
+
+  return mask
+}
+
+function getWorldPreviewMask(options: SceneOptions, canvas: Size) {
+  const lakeSelection = selectLakePath(options)
+  const maskSize = getWorldMaskSize(canvas)
+  const scaledFeather = Math.max(
+    0,
+    options.water.coastFeather * (maskSize.width / Math.max(canvas.width, 1)),
+  )
+  const key =
+    `land-v2:${lakeSelection.id}:${maskSize.width}x${maskSize.height}:` +
+    `${scaledFeather.toFixed(2)}:${options.water.reveal.toFixed(3)}`
+  const cached = getCachedCanvas(worldPreviewMaskCache, key)
+
+  if (cached) {
+    return cached
+  }
+
+  const hardMask = getWorldLandMask(options, lakeSelection, canvas)
+  const mask = createSizedCanvas(maskSize)
+  const maskCtx = mask.getContext('2d')
+  if (!maskCtx) {
+    throw new Error('World preview mask canvas could not be created')
+  }
+
+  if (options.mode === 'styled' && options.water.reveal > 0 && scaledFeather > 0) {
+    maskCtx.globalAlpha = options.water.reveal
+    maskCtx.filter = `blur(${scaledFeather}px)`
+    maskCtx.drawImage(hardMask, 0, 0)
+    maskCtx.filter = 'none'
+  }
+
+  maskCtx.globalAlpha = 1
+  maskCtx.drawImage(hardMask, 0, 0)
+  rememberCanvas(worldPreviewMaskCache, key, mask, 8)
+  return mask
+}
+
 function getLandMask(options: SceneOptions, canvas: Size, feather: number) {
   const roundedFeather = Math.round(feather)
-  const lakeSelection = selectLakePath(options, canvas)
+  const lakeSelection = selectLakePath(options)
   const key = getCacheKey(canvas, options.image, options.view, `land:${roundedFeather}:${lakeSelection.id}`, options.frame)
   const cached = getCachedCanvas(landMaskCache, key)
 
@@ -405,10 +484,14 @@ function getLandMask(options: SceneOptions, canvas: Size, feather: number) {
   }
 
   maskCtx.fillStyle = '#fff'
-  fillGeo(maskCtx, canvas, options.image, options.view, options.landGeo, options.frame)
-  maskCtx.globalCompositeOperation = 'destination-out'
-  fillMapPath(maskCtx, canvas, options.image, options.view, lakeSelection.path, 'evenodd', options.frame)
-  maskCtx.globalCompositeOperation = 'source-over'
+  drawTransformedCanvas(
+    maskCtx,
+    canvas,
+    options.image,
+    options.view,
+    getWorldLandMask(options, lakeSelection, canvas),
+    options.frame,
+  )
   maskCtx.filter = 'none'
   rememberCanvas(landMaskCache, key, mask, 6)
 
@@ -448,7 +531,7 @@ function getOverlayCanvas(options: SceneOptions, canvas: Size) {
     return null
   }
 
-  const lakeSelection = selectLakePath(options, canvas)
+  const lakeSelection = selectLakePath(options)
   const key = getCacheKey(
     canvas,
     options.image,
@@ -606,6 +689,48 @@ export function renderScene(ctx: CanvasRenderingContext2D, options: SceneOptions
   const overlay = isPreview ? null : getOverlayCanvas(options, canvas)
   if (overlay) {
     ctx.drawImage(overlay, 0, 0)
+  }
+}
+
+export function renderWorldTexture(ctx: CanvasRenderingContext2D, options: SceneOptions) {
+  const canvas = {
+    width: ctx.canvas.width,
+    height: ctx.canvas.height,
+  }
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height)
+  drawBaseImage(ctx, options, canvas)
+
+  if (options.mode === 'heightmap') {
+    convertToHeightmap(ctx, canvas)
+    return
+  }
+
+  ctx.globalCompositeOperation = 'destination-in'
+  ctx.drawImage(getWorldPreviewMask(options, canvas), 0, 0, canvas.width, canvas.height)
+  ctx.globalCompositeOperation = 'source-over'
+
+  if (options.relief.enabled) {
+    applyReliefShading(ctx, canvas, options.relief.strength)
+  }
+
+  const transform = getImageTransform(canvas, options.image, options.view, options.frame)
+  const lakeSelection = selectLakePath(options)
+
+  ctx.lineCap = 'round'
+  ctx.lineJoin = 'round'
+
+  if (options.overlays.coastlines) {
+    ctx.strokeStyle = 'rgba(247, 252, 246, 0.34)'
+    ctx.lineWidth = Math.max(0.35, 0.72 * Math.min(transform.scale, 1))
+    strokeGeo(ctx, canvas, options.image, options.view, options.coastlineGeo, options.frame)
+    strokeMapPath(ctx, canvas, options.image, options.view, lakeSelection.path, options.frame)
+  }
+
+  if (options.overlays.borders) {
+    ctx.strokeStyle = 'rgba(18, 24, 20, 0.38)'
+    ctx.lineWidth = Math.max(0.32, 0.58 * Math.min(transform.scale, 1))
+    strokeGeo(ctx, canvas, options.image, options.view, options.countryGeo, options.frame)
   }
 }
 

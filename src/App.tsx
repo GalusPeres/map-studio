@@ -11,11 +11,18 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
-import { GlobeView } from './components/GlobeView'
+import {
+  GlobeView,
+  GLOBE_MAX_DISTANCE,
+  GLOBE_MIN_DISTANCE,
+  GLOBE_ORTHO_VIEW_HEIGHT,
+  type GlobeOrientation,
+  type GlobeViewHandle,
+} from './components/GlobeView'
 import {
   createCroppedExportDataUrl,
   imagePointFromScreen,
-  renderScene,
+  renderWorldTexture,
   screenOffsetForImagePoint,
   type ExportFormat,
   type ImageAdjustments,
@@ -43,7 +50,6 @@ import {
   type ResolutionOption,
 } from './lib/mapSources'
 import {
-  clearCurrentImage,
   loadCurrentImage,
   loadStudioState,
   saveCurrentImage,
@@ -54,10 +60,6 @@ type LoadState = 'idle' | 'loading' | 'ready' | 'error'
 type ImageKind = 'local' | 'nasa' | 'none'
 type EditorMode = 'navigate' | 'camera'
 type ViewMode = 'map' | 'globe'
-type IdleWindow = Window & {
-  cancelIdleCallback?: (handle: number) => void
-  requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number
-}
 
 const initialWater: WaterStyle = {
   coastFeather: 8,
@@ -104,6 +106,21 @@ function clamp(value: number, min: number, max: number) {
   return Math.min(Math.max(value, min), max)
 }
 
+function mixHexColors(base: string, target: string, amount: number) {
+  const parse = (color: string) => [
+    Number.parseInt(color.slice(1, 3), 16),
+    Number.parseInt(color.slice(3, 5), 16),
+    Number.parseInt(color.slice(5, 7), 16),
+  ]
+  const baseRgb = parse(base)
+  const targetRgb = parse(target)
+  const mixed = baseRgb.map((channel, index) =>
+    Math.round(channel + ((targetRgb[index] ?? channel) - channel) * clamp(amount, 0, 1)),
+  )
+
+  return `#${mixed.map((channel) => channel.toString(16).padStart(2, '0')).join('')}`
+}
+
 function normalizeAdjustments(saved: Partial<ImageAdjustments> | undefined): ImageAdjustments {
   return {
     ...initialAdjustments,
@@ -144,6 +161,10 @@ function getNasaImageLabel(sourceId: string, resolutionIndex: number) {
   const resolution = resolutionOptions[resolutionIndex] ?? resolutionOptions[0]
 
   return `${source.name} - ${resolution.label}`
+}
+
+function getNasaCacheKey(sourceId: string, resolutionIndex: number, month: string) {
+  return `nasa:${sourceId}:${resolutionIndex}:${month}`
 }
 
 function computeExportFrame(width: number, height: number): Rect {
@@ -211,48 +232,166 @@ function getDrawTransform(
   }
 }
 
-function getLiveCanvasTransform(
+// Keep the image content framed by the export rect fixed when the stage resizes.
+function rescaleViewForStage(
+  image: { naturalHeight: number; naturalWidth: number },
+  oldStage: { width: number; height: number },
+  newStage: { width: number; height: number },
+  oldFrame: Rect,
+  newFrame: Rect,
+  view: ViewState,
+): ViewState {
+  const oldDraw = getDrawTransform(oldStage, image, view)
+  if (oldDraw.drawWidth <= 0 || oldDraw.drawHeight <= 0) {
+    return view
+  }
+
+  const contentLeft = (oldFrame.x - oldDraw.x) / oldDraw.drawWidth
+  const contentTop = (oldFrame.y - oldDraw.y) / oldDraw.drawHeight
+  const contentWidth = oldFrame.width / oldDraw.drawWidth
+  const contentHeight = oldFrame.height / oldDraw.drawHeight
+  if (contentWidth <= 0 || contentHeight <= 0) {
+    return view
+  }
+
+  const newDrawWidth = newFrame.width / contentWidth
+  const newDrawHeight = newFrame.height / contentHeight
+  const fitScale = Math.min(newStage.width / image.naturalWidth, newStage.height / image.naturalHeight)
+  const zoomX = newDrawWidth / Math.max(image.naturalWidth * fitScale * view.stretchX, 1e-6)
+  const zoomY = newDrawHeight / Math.max(image.naturalHeight * fitScale * view.stretchY, 1e-6)
+  const newDrawX = newFrame.x - contentLeft * newDrawWidth
+  const newDrawY = newFrame.y - contentTop * newDrawHeight
+
+  return {
+    offsetX: newDrawX - newStage.width / 2 + newDrawWidth / 2,
+    offsetY: newDrawY - newStage.height / 2 + newDrawHeight / 2,
+    stretchX: view.stretchX,
+    stretchY: view.stretchY,
+    zoom: clamp((zoomX + zoomY) / 2, 0.05, 20),
+  }
+}
+
+// Shared geographic framing so the 2D and globe views can hand position/zoom to each other.
+type GeoView = { lat: number; latSpan: number; lon: number }
+
+function normalizeLon(lon: number) {
+  return (((lon + 180) % 360) + 360) % 360 - 180
+}
+
+function viewToGeo(
+  image: { naturalHeight: number; naturalWidth: number },
   stage: { width: number; height: number },
-  image: { naturalHeight: number; naturalWidth: number } | null,
-  renderedView: ViewState,
-  liveView: ViewState,
-) {
-  if (!image || stage.width <= 1 || stage.height <= 1) {
-    return 'none'
+  frame: Rect,
+  view: ViewState,
+): GeoView {
+  const draw = getDrawTransform(stage, image, view)
+  const centerX = frame.x + frame.width / 2
+  const centerY = frame.y + frame.height / 2
+  const u = (centerX - draw.x) / Math.max(draw.drawWidth, 1e-6)
+  const v = (centerY - draw.y) / Math.max(draw.drawHeight, 1e-6)
+  return {
+    lat: 90 - v * 180,
+    latSpan: clamp((frame.height / Math.max(draw.drawHeight, 1e-6)) * 180, 1, 180),
+    lon: normalizeLon(u * 360 - 180),
   }
+}
 
-  const rendered = getDrawTransform(stage, image, renderedView)
-  const live = getDrawTransform(stage, image, liveView)
-  const scaleX = live.drawWidth / Math.max(rendered.drawWidth, 1)
-  const scaleY = live.drawHeight / Math.max(rendered.drawHeight, 1)
-  const translateX = live.x - rendered.x * scaleX
-  const translateY = live.y - rendered.y * scaleY
+function geoToView(
+  image: { naturalHeight: number; naturalWidth: number },
+  stage: { width: number; height: number },
+  frame: Rect,
+  stretchX: number,
+  stretchY: number,
+  geo: GeoView,
+): ViewState {
+  const drawHeight = (frame.height * 180) / clamp(geo.latSpan, 1, 180)
+  const fitScale = Math.min(stage.width / image.naturalWidth, stage.height / image.naturalHeight)
+  const zoom = clamp(drawHeight / Math.max(image.naturalHeight * fitScale * stretchY, 1e-6), 0.05, 20)
+  const drawWidth = image.naturalWidth * fitScale * zoom * stretchX
+  const resolvedHeight = image.naturalHeight * fitScale * zoom * stretchY
+  const u = (geo.lon + 180) / 360
+  const v = (90 - geo.lat) / 180
+  const drawX = frame.x + frame.width / 2 - u * drawWidth
+  const drawY = frame.y + frame.height / 2 - v * resolvedHeight
 
-  if (
-    Math.abs(scaleX - 1) < 0.0001 &&
-    Math.abs(scaleY - 1) < 0.0001 &&
-    Math.abs(translateX) < 0.1 &&
-    Math.abs(translateY) < 0.1
-  ) {
-    return 'none'
+  return {
+    offsetX: drawX - stage.width / 2 + drawWidth / 2,
+    offsetY: drawY - stage.height / 2 + resolvedHeight / 2,
+    stretchX,
+    stretchY,
+    zoom,
   }
+}
 
-  return `translate(${translateX}px, ${translateY}px) scale(${scaleX}, ${scaleY})`
+function geoToOrientation(
+  stage: { width: number; height: number },
+  frame: Rect,
+  geo: GeoView,
+): GlobeOrientation {
+  const frameRatio = frame.height / Math.max(stage.height, 1)
+  const psi = (clamp(geo.latSpan, 1, 180) / 2) * (Math.PI / 180)
+  const projectedHalfExtent = Math.max(Math.sin(psi), 1e-6)
+  const distance = clamp(
+    (2 * projectedHalfExtent) /
+      Math.max(frameRatio * GLOBE_ORTHO_VIEW_HEIGHT, 1e-6),
+    GLOBE_MIN_DISTANCE,
+    GLOBE_MAX_DISTANCE,
+  )
+  return {
+    azimuth: (geo.lon * Math.PI) / 180 + Math.PI / 2,
+    distance,
+    polar: Math.PI / 2 - (geo.lat * Math.PI) / 180,
+  }
+}
+
+function orientationToGeo(
+  stage: { width: number; height: number },
+  frame: Rect,
+  orientation: GlobeOrientation,
+): GeoView {
+  const frameRatio = frame.height / Math.max(stage.height, 1)
+  const projectedHalfExtent = clamp(
+    (frameRatio * GLOBE_ORTHO_VIEW_HEIGHT * orientation.distance) / 2,
+    0,
+    1,
+  )
+  const psi = Math.asin(projectedHalfExtent)
+  return {
+    lat: ((Math.PI / 2 - orientation.polar) * 180) / Math.PI,
+    latSpan: clamp((2 * psi * 180) / Math.PI, 1, 180),
+    lon: normalizeLon(((orientation.azimuth - Math.PI / 2) * 180) / Math.PI),
+  }
 }
 
 function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const worldTextureRef = useRef<HTMLCanvasElement | null>(null)
   const drawFrameRef = useRef<number | null>(null)
-  const renderCommitTimeoutRef = useRef<number | null>(null)
-  const globeExportRef = useRef<{
-    exportFrame: (width: number, height: number, frame: Rect, format: ExportFormat) => string | null
-  } | null>(null)
+  const scheduleDrawRef = useRef<() => void>(() => undefined)
+  const globeExportRef = useRef<GlobeViewHandle | null>(null)
+  const worldTextureFrameRef = useRef<number | null>(null)
   const imageSaveFrameRef = useRef<number | null>(null)
-  const textureFrameRef = useRef<number | null>(null)
   const stateSaveFrameRef = useRef<number | null>(null)
+  const cameraStateCommitRef = useRef<number | null>(null)
+  const inspectStateCommitRef = useRef<number | null>(null)
+  const resizeCommitRef = useRef<number | null>(null)
+  const resizeSessionRef = useRef<{
+    cameraView: ViewState
+    frame: Rect
+    globeOrientation: GlobeOrientation | null
+    renderedCameraView: ViewState
+    stage: { height: number; width: number }
+  } | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const imageRef = useRef<HTMLImageElement | null>(null)
   const stageRef = useRef<HTMLDivElement | null>(null)
+  const viewerLayerRef = useRef<HTMLDivElement | null>(null)
+  const stageSizeRef = useRef({ height: 1, width: 1 })
+  const frameRectRef = useRef<Rect | null>(null)
+  const viewModeRef = useRef<ViewMode>('map')
+  const cameraViewRef = useRef<ViewState>(initialView)
+  const renderedCameraViewRef = useRef<ViewState>(initialView)
+  const inspectViewRef = useRef<ViewState>(initialInspectView)
   const draggingRef = useRef<{
     editorMode: EditorMode
     inspectView: ViewState
@@ -270,7 +409,7 @@ function App() {
   const [imageKind, setImageKind] = useState<ImageKind>('none')
   const [imageLabel, setImageLabel] = useState('No map loaded')
   const [imageRevision, setImageRevision] = useState(0)
-  const [imageSize, setImageSize] = useState<{ naturalHeight: number; naturalWidth: number } | null>(null)
+  const [worldTextureSource, setWorldTextureSource] = useState<HTMLCanvasElement | null>(null)
   const [loadState, setLoadState] = useState<LoadState>('idle')
   const [status, setStatus] = useState('Load a NASA map or import a local image.')
   const [cameraView, setCameraView] = useState<ViewState>(initialView)
@@ -279,12 +418,14 @@ function App() {
   const [viewMode, setViewMode] = useState<ViewMode>('map')
   const [renderMode, setRenderMode] = useState<RenderMode>('styled')
   const [water, setWater] = useState<WaterStyle>(initialWater)
+  const [coastBlurDraft, setCoastBlurDraft] = useState(initialWater.coastFeather)
+  const [shallowRevealDraft, setShallowRevealDraft] = useState(initialWater.reveal)
   const [adjustments, setAdjustments] = useState<ImageAdjustments>(initialAdjustments)
   const [overlays, setOverlays] = useState<OverlayStyle>(initialOverlays)
   const [relief, setRelief] = useState<ReliefStyle>(initialRelief)
   const [frameRect, setFrameRect] = useState<Rect | null>(null)
   const [stageSize, setStageSize] = useState({ height: 1, width: 1 })
-  const [globeTextureUrl, setGlobeTextureUrl] = useState<string | null>(null)
+  const [globeInitialOrientation, setGlobeInitialOrientation] = useState<GlobeOrientation | null>(null)
   const [hasRestored, setHasRestored] = useState(false)
   const [lakePaths, setLakePaths] = useState(() => getLakePaths())
   const [renderedCameraView, setRenderedCameraView] = useState<ViewState>(initialView)
@@ -295,12 +436,29 @@ function App() {
   )
   const selectedResolution = resolutionOptions[resolutionIndex] ?? resolutionOptions[0]
   const selectedExportSize = exportSizes[exportIndex] ?? exportSizes[0]
-  const mapCanvasStyle = useMemo(
+  const seaDisplayColor = useMemo(
+    () => mixHexColors('#0c1112', water.color, water.opacity),
+    [water.color, water.opacity],
+  )
+  const mapAdjustmentFilter = useMemo(() => {
+    const vividSaturation = adjustments.saturation + adjustments.vibrance * 1.8
+    const vividContrast = adjustments.contrast + adjustments.vibrance * 0.22
+
+    return [
+      `brightness(${adjustments.brightness}%)`,
+      `contrast(${vividContrast}%)`,
+      `saturate(${vividSaturation}%)`,
+      `hue-rotate(${adjustments.hue}deg)`,
+    ].join(' ')
+  }, [adjustments])
+  const previewWater = useMemo<WaterStyle>(
     () => ({
-      transform: getLiveCanvasTransform(stageSize, imageSize, renderedCameraView, cameraView),
-      transformOrigin: '0 0',
+      coastFeather: water.coastFeather,
+      color: '#000000',
+      opacity: initialWater.opacity,
+      reveal: water.reveal,
     }),
-    [cameraView, imageSize, renderedCameraView, stageSize],
+    [water.coastFeather, water.reveal],
   )
   const viewerTransform = useMemo(
     () =>
@@ -329,36 +487,84 @@ function App() {
       const centerX = rect.width / 2
       const centerY = rect.height / 2
 
+      const liveInspectView = inspectViewRef.current
+
       return {
-        x: (x - centerX - inspectView.offsetX) / inspectView.zoom + centerX,
-        y: (y - centerY - inspectView.offsetY) / inspectView.zoom + centerY,
+        x: (x - centerX - liveInspectView.offsetX) / liveInspectView.zoom + centerX,
+        y: (y - centerY - liveInspectView.offsetY) / liveInspectView.zoom + centerY,
       }
     },
-    [inspectView],
+    [],
   )
 
-  const scheduleRenderCommit = useCallback(() => {
-    if (renderCommitTimeoutRef.current !== null) {
-      window.clearTimeout(renderCommitTimeoutRef.current)
+  const applyLiveCameraView = useCallback((nextView: ViewState, commitImmediately = false) => {
+    cameraViewRef.current = nextView
+    scheduleDrawRef.current()
+
+    if (cameraStateCommitRef.current !== null) {
+      window.clearTimeout(cameraStateCommitRef.current)
     }
 
-    renderCommitTimeoutRef.current = window.setTimeout(() => {
-      setRenderedCameraView((current) => {
-        if (
-          current.offsetX === cameraView.offsetX &&
-          current.offsetY === cameraView.offsetY &&
-          current.stretchX === cameraView.stretchX &&
-          current.stretchY === cameraView.stretchY &&
-          current.zoom === cameraView.zoom
-        ) {
-          return current
-        }
+    if (commitImmediately) {
+      cameraStateCommitRef.current = null
+      setCameraView(nextView)
+      return
+    }
 
-        return cameraView
-      })
-      renderCommitTimeoutRef.current = null
-    }, 260)
+    cameraStateCommitRef.current = window.setTimeout(() => {
+      setCameraView(cameraViewRef.current)
+      cameraStateCommitRef.current = null
+    }, 90)
+  }, [])
+
+  const applyLiveInspectView = useCallback((nextView: ViewState, commitImmediately = false) => {
+    inspectViewRef.current = nextView
+
+    const viewerLayer = viewerLayerRef.current
+    if (viewerLayer) {
+      viewerLayer.style.transform =
+        `translate(calc(-50% + ${nextView.offsetX}px), calc(-50% + ${nextView.offsetY}px)) scale(${nextView.zoom})`
+    }
+
+    if (inspectStateCommitRef.current !== null) {
+      window.clearTimeout(inspectStateCommitRef.current)
+    }
+
+    if (commitImmediately) {
+      inspectStateCommitRef.current = null
+      setInspectView(nextView)
+      return
+    }
+
+    inspectStateCommitRef.current = window.setTimeout(() => {
+      setInspectView(inspectViewRef.current)
+      inspectStateCommitRef.current = null
+    }, 90)
+  }, [])
+
+  useLayoutEffect(() => {
+    cameraViewRef.current = cameraView
+    scheduleDrawRef.current()
   }, [cameraView])
+
+  useEffect(() => {
+    renderedCameraViewRef.current = renderedCameraView
+  }, [renderedCameraView])
+
+  useEffect(() => {
+    inspectViewRef.current = inspectView
+  }, [inspectView])
+
+  useEffect(() => {
+    return () => {
+      if (cameraStateCommitRef.current !== null) {
+        window.clearTimeout(cameraStateCommitRef.current)
+      }
+      if (inspectStateCommitRef.current !== null) {
+        window.clearTimeout(inspectStateCommitRef.current)
+      }
+    }
+  }, [])
 
   const fetchImageAsDataUrl = useCallback(async (url: string) => {
     if (window.mapStudio) {
@@ -535,7 +741,10 @@ function App() {
         setEditorMode('camera')
         setViewMode('map')
         setRenderMode(savedState.renderMode === 'heightmap' ? 'styled' : savedState.renderMode)
-        setWater(normalizeWater(savedState.water))
+        const restoredWater = normalizeWater(savedState.water)
+        setWater(restoredWater)
+        setCoastBlurDraft(restoredWater.coastFeather)
+        setShallowRevealDraft(restoredWater.reveal)
         setAdjustments(normalizeAdjustments(savedState.adjustments))
         setOverlays(savedState.overlays)
         setRelief(normalizeRelief(savedState.relief))
@@ -544,11 +753,19 @@ function App() {
         if (restoredKind === 'nasa') {
           const source = mapSources.find((item) => item.id === savedState.sourceId) ?? mapSources[0]
           const resolution = resolutionOptions[savedState.resolutionIndex] ?? resolutionOptions[0]
+          const cacheKey = getNasaCacheKey(
+            savedState.sourceId,
+            savedState.resolutionIndex,
+            savedState.month,
+          )
           setLoadState('loading')
-          setStatus('Restoring NASA image...')
+          setStatus('Restoring cached NASA image...')
 
           try {
-            const dataUrl = await fetchNasaMapDataUrl(source, resolution, savedState.month, setStatus)
+            const cachedImage = await loadCurrentImage(cacheKey)
+            const dataUrl =
+              cachedImage?.url ??
+              (await fetchNasaMapDataUrl(source, resolution, savedState.month, setStatus))
 
             if (!active) {
               return
@@ -556,8 +773,11 @@ function App() {
 
             setImageUrl(dataUrl)
             setLoadState('ready')
-            setStatus('Last session restored.')
-            clearCurrentImage().catch(() => undefined)
+            setStatus(cachedImage ? 'Last session restored from local cache.' : 'Last session restored.')
+
+            if (!cachedImage) {
+              saveCurrentImage(dataUrl, cacheKey).catch(() => undefined)
+            }
           } catch {
             if (!active) {
               return
@@ -572,14 +792,17 @@ function App() {
         }
       }
 
-      const savedImage = savedState?.imageKind === 'local' || !savedState ? await loadCurrentImage() : null
+      const savedImage =
+        savedState?.imageKind === 'local' || !savedState
+          ? await loadCurrentImage(savedState ? 'local' : undefined)
+          : null
 
       if (!active) {
         return
       }
 
       if (savedImage) {
-        setImageUrl(savedImage)
+        setImageUrl(savedImage.url)
         setImageKind('local')
         setLoadState('ready')
         setStatus('Last session restored.')
@@ -659,58 +882,7 @@ function App() {
   ])
 
   useEffect(() => {
-    if (!hasRestored || loadState !== 'ready') {
-      return
-    }
-
-    let active = true
-    let timer: number | null = null
-    let idleHandle: number | null = null
-    const idleWindow = window as IdleWindow
-    const warmDetailMask = () => {
-      warmHighResolutionLakePath()
-        .then(() => {
-          if (active) {
-            setLakePaths(getLakePaths())
-          }
-        })
-        .catch(() => undefined)
-    }
-
-    if (idleWindow.requestIdleCallback) {
-      idleHandle = idleWindow.requestIdleCallback(warmDetailMask)
-    } else {
-      timer = window.setTimeout(warmDetailMask, 3500)
-    }
-
-    return () => {
-      active = false
-      if (idleHandle !== null) {
-        idleWindow.cancelIdleCallback?.(idleHandle)
-      }
-      if (timer !== null) {
-        window.clearTimeout(timer)
-      }
-    }
-  }, [hasRestored, loadState])
-
-  useEffect(() => {
-    if (!imageUrl) {
-      return
-    }
-
-    scheduleRenderCommit()
-
-    return () => {
-      if (renderCommitTimeoutRef.current !== null) {
-        window.clearTimeout(renderCommitTimeoutRef.current)
-        renderCommitTimeoutRef.current = null
-      }
-    }
-  }, [cameraView, imageUrl, scheduleRenderCommit])
-
-  useEffect(() => {
-    if (!hasRestored || !imageUrl || imageKind !== 'local') {
+    if (!hasRestored || !imageUrl || imageKind === 'none') {
       return
     }
 
@@ -719,7 +891,11 @@ function App() {
     }
 
     imageSaveFrameRef.current = window.setTimeout(() => {
-      saveCurrentImage(imageUrl).catch(() => {
+      const cacheKey =
+        imageKind === 'nasa'
+          ? getNasaCacheKey(sourceId, resolutionIndex, month)
+          : 'local'
+      saveCurrentImage(imageUrl, cacheKey).catch(() => {
         setStatus('Image could not be saved locally.')
       })
       imageSaveFrameRef.current = null
@@ -731,7 +907,7 @@ function App() {
         imageSaveFrameRef.current = null
       }
     }
-  }, [hasRestored, imageKind, imageUrl])
+  }, [hasRestored, imageKind, imageUrl, month, resolutionIndex, sourceId])
 
   const loadNasaMap = useCallback(async () => {
     setLoadState('loading')
@@ -741,7 +917,10 @@ function App() {
       const dataUrl = await fetchTiledNasaMap()
       setImageUrl(dataUrl)
       setImageKind('nasa')
-      clearCurrentImage().catch(() => undefined)
+      saveCurrentImage(
+        dataUrl,
+        getNasaCacheKey(selectedSource.id, resolutionIndex, month),
+      ).catch(() => undefined)
       setImageLabel(getNasaImageLabel(selectedSource.id, resolutionIndex))
       setLoadState('ready')
       setCameraView(initialView)
@@ -752,13 +931,14 @@ function App() {
       setLoadState('error')
       setStatus(error instanceof Error ? error.message : 'Map could not be loaded.')
     }
-  }, [fetchTiledNasaMap, resolutionIndex, selectedSource])
+  }, [fetchTiledNasaMap, month, resolutionIndex, selectedSource])
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current
     const stage = stageRef.current
     const image = imageRef.current
-    if (!canvas || !stage || !image || !image.complete) {
+    const worldTexture = worldTextureRef.current
+    if (!canvas || !stage || !image || !image.complete || !worldTexture) {
       return
     }
 
@@ -777,27 +957,38 @@ function App() {
       return
     }
 
-    renderScene(ctx, {
-      adjustments,
-      coastlineGeo,
-      countryGeo: countryBordersGeo,
-      image,
-      lakePaths,
-      landGeo,
-      mode: renderMode,
-      overlays,
-      quality: 'final',
-      relief,
-      view: {
-        offsetX: renderedCameraView.offsetX * pixelRatio,
-        offsetY: renderedCameraView.offsetY * pixelRatio,
-        stretchX: renderedCameraView.stretchX,
-        stretchY: renderedCameraView.stretchY,
-        zoom: renderedCameraView.zoom,
+    const liveView = cameraViewRef.current
+    const transform = getDrawTransform(
+      { height, width },
+      { naturalHeight: image.naturalHeight, naturalWidth: image.naturalWidth },
+      {
+        offsetX: liveView.offsetX * pixelRatio,
+        offsetY: liveView.offsetY * pixelRatio,
+        stretchX: liveView.stretchX,
+        stretchY: liveView.stretchY,
+        zoom: liveView.zoom,
       },
-      water,
-    })
-  }, [adjustments, lakePaths, overlays, relief, renderedCameraView, renderMode, water])
+    )
+
+    ctx.clearRect(0, 0, width, height)
+
+    if (transform.drawWidth > 0) {
+      const firstRepeat = Math.floor((0 - transform.x) / transform.drawWidth) - 1
+      const lastRepeat = Math.ceil((width - transform.x) / transform.drawWidth) + 1
+
+      for (let repeat = firstRepeat; repeat <= lastRepeat; repeat += 1) {
+        ctx.drawImage(
+          worldTexture,
+          transform.x + repeat * transform.drawWidth,
+          transform.y,
+          transform.drawWidth,
+          transform.drawHeight,
+        )
+      }
+    }
+
+    renderedCameraViewRef.current = liveView
+  }, [])
 
   const scheduleDraw = useCallback(() => {
     if (drawFrameRef.current !== null) {
@@ -809,6 +1000,10 @@ function App() {
       draw()
     })
   }, [draw])
+
+  useEffect(() => {
+    scheduleDrawRef.current = scheduleDraw
+  }, [scheduleDraw])
 
   useLayoutEffect(() => {
     scheduleDraw()
@@ -822,6 +1017,10 @@ function App() {
   }, [scheduleDraw, imageUrl])
 
   useEffect(() => {
+    viewModeRef.current = viewMode
+  }, [viewMode])
+
+  useEffect(() => {
     const stage = stageRef.current
     if (!stage) {
       return
@@ -830,28 +1029,107 @@ function App() {
     const observer = new ResizeObserver(([entry]) => {
       const width = entry.contentRect.width
       const height = entry.contentRect.height
-      setStageSize({ height, width })
-      setFrameRect(computeExportFrame(width, height))
-      draw()
+      const newStage = { height, width }
+      const newFrame = computeExportFrame(width, height)
+      const oldStage = stageSizeRef.current
+      const oldFrame = frameRectRef.current
+
+      stageSizeRef.current = newStage
+      frameRectRef.current = newFrame
+      setStageSize(newStage)
+      setFrameRect(newFrame)
+
+      if (!oldFrame || oldStage.width <= 1 || oldStage.height <= 1) {
+        scheduleDrawRef.current()
+        return
+      }
+
+      if (!resizeSessionRef.current) {
+        resizeSessionRef.current = {
+          cameraView: cameraViewRef.current,
+          frame: oldFrame,
+          globeOrientation:
+            viewModeRef.current === 'globe'
+              ? globeExportRef.current?.getOrientation() ?? null
+              : null,
+          renderedCameraView: renderedCameraViewRef.current,
+          stage: oldStage,
+        }
+      }
+
+      if (resizeCommitRef.current !== null) {
+        window.clearTimeout(resizeCommitRef.current)
+      }
+
+      resizeCommitRef.current = window.setTimeout(() => {
+        const session = resizeSessionRef.current
+        const image = imageRef.current
+        const latestStage = stageSizeRef.current
+        const latestFrame = frameRectRef.current
+
+        if (session && image && latestFrame) {
+          const dims = { naturalHeight: image.naturalHeight, naturalWidth: image.naturalWidth }
+          const nextCamera = rescaleViewForStage(
+            dims,
+            session.stage,
+            latestStage,
+            session.frame,
+            latestFrame,
+            session.cameraView,
+          )
+          const nextRenderedCamera = rescaleViewForStage(
+            dims,
+            session.stage,
+            latestStage,
+            session.frame,
+            latestFrame,
+            session.renderedCameraView,
+          )
+
+          cameraViewRef.current = nextCamera
+          renderedCameraViewRef.current = nextRenderedCamera
+          setCameraView(nextCamera)
+          setRenderedCameraView(nextRenderedCamera)
+
+          if (session.globeOrientation) {
+            const oldFrameRatio = session.frame.height / Math.max(session.stage.height, 1)
+            const newFrameRatio = latestFrame.height / Math.max(latestStage.height, 1)
+            globeExportRef.current?.setOrientation({
+              ...session.globeOrientation,
+              distance: clamp(
+                session.globeOrientation.distance *
+                  (oldFrameRatio / Math.max(newFrameRatio, 1e-6)),
+                GLOBE_MIN_DISTANCE,
+                GLOBE_MAX_DISTANCE,
+              ),
+            })
+          }
+        }
+
+        resizeSessionRef.current = null
+        resizeCommitRef.current = null
+      }, 140)
     })
     observer.observe(stage)
 
-    return () => observer.disconnect()
-  }, [draw])
+    return () => {
+      observer.disconnect()
+      if (resizeCommitRef.current !== null) {
+        window.clearTimeout(resizeCommitRef.current)
+        resizeCommitRef.current = null
+      }
+    }
+  }, [])
 
   const handleImageLoaded = useCallback(() => {
     const nextImage = new Image()
     imageRef.current = nextImage
     nextImage.onload = () => {
-      setImageSize({
-        naturalHeight: nextImage.naturalHeight,
-        naturalWidth: nextImage.naturalWidth,
-      })
       setImageRevision((current) => current + 1)
-      draw()
+      scheduleDrawRef.current()
     }
     nextImage.src = imageUrl ?? ''
-  }, [draw, imageUrl])
+  }, [imageUrl])
 
   useEffect(() => {
     if (imageUrl) {
@@ -860,27 +1138,45 @@ function App() {
   }, [handleImageLoaded, imageUrl])
 
   useEffect(() => {
-    const image = imageRef.current
-    if (!image || !image.complete || viewMode !== 'globe') {
+    if (imageRevision === 0 || lakePaths.detail) {
       return
     }
 
-    if (textureFrameRef.current !== null) {
-      window.clearTimeout(textureFrameRef.current)
+    let active = true
+    warmHighResolutionLakePath()
+      .then(() => {
+        if (active) {
+          setLakePaths(getLakePaths())
+        }
+      })
+      .catch(() => undefined)
+
+    return () => {
+      active = false
+    }
+  }, [imageRevision, lakePaths.detail])
+
+  useEffect(() => {
+    const image = imageRef.current
+    if (!image || !image.complete || imageRevision === 0) {
+      return
     }
 
-    textureFrameRef.current = window.setTimeout(() => {
-      const canvas = document.createElement('canvas')
-      canvas.width = 2048
-      canvas.height = 1024
-      const ctx = canvas.getContext('2d')
+    if (worldTextureFrameRef.current !== null) {
+      window.clearTimeout(worldTextureFrameRef.current)
+    }
 
+    worldTextureFrameRef.current = window.setTimeout(() => {
+      const texture = document.createElement('canvas')
+      texture.width = image.naturalWidth
+      texture.height = image.naturalHeight
+      const ctx = texture.getContext('2d')
       if (!ctx) {
         return
       }
 
-      renderScene(ctx, {
-        adjustments,
+      renderWorldTexture(ctx, {
+        adjustments: initialAdjustments,
         coastlineGeo,
         countryGeo: countryBordersGeo,
         image,
@@ -888,22 +1184,55 @@ function App() {
         landGeo,
         mode: renderMode,
         overlays,
+        quality: 'final',
         relief,
+        transparentWater: true,
         view: initialView,
-        water,
+        water: previewWater,
       })
 
-      setGlobeTextureUrl(canvas.toDataURL('image/png'))
-      textureFrameRef.current = null
-    }, 180)
+      worldTextureRef.current = texture
+      setWorldTextureSource(texture)
+      scheduleDrawRef.current()
+      worldTextureFrameRef.current = null
+    }, 100)
 
     return () => {
-      if (textureFrameRef.current !== null) {
-        window.clearTimeout(textureFrameRef.current)
-        textureFrameRef.current = null
+      if (worldTextureFrameRef.current !== null) {
+        window.clearTimeout(worldTextureFrameRef.current)
+        worldTextureFrameRef.current = null
       }
     }
-  }, [adjustments, imageRevision, imageUrl, lakePaths, overlays, relief, renderMode, viewMode, water])
+  }, [
+    imageRevision,
+    lakePaths,
+    overlays,
+    previewWater,
+    relief,
+    renderMode,
+  ])
+
+  const updateWaterColor = useCallback((color: string) => {
+    setWater((current) => (current.color === color ? current : { ...current, color }))
+  }, [])
+
+  const commitCoastBlur = useCallback((value: number) => {
+    setCoastBlurDraft(value)
+    setWater((current) =>
+      current.coastFeather === value
+        ? current
+        : { ...current, coastFeather: value },
+    )
+  }, [])
+
+  const commitShallowReveal = useCallback((value: number) => {
+    setShallowRevealDraft(value)
+    setWater((current) =>
+      current.reveal === value
+        ? current
+        : { ...current, reveal: value },
+    )
+  }, [])
 
   const handleFileSelected = (file: File | undefined) => {
     if (!file) {
@@ -922,6 +1251,37 @@ function App() {
       setStatus(`Local image loaded: ${file.name}`)
     }
     reader.readAsDataURL(file)
+  }
+
+  const enterGlobeView = () => {
+    if (viewMode === 'globe') {
+      return
+    }
+    const image = imageRef.current
+    const frame = frameRect ?? computeExportFrame(stageSize.width, stageSize.height)
+    if (image && stageSize.width > 1 && stageSize.height > 1) {
+      const dims = { naturalHeight: image.naturalHeight, naturalWidth: image.naturalWidth }
+      const geo = viewToGeo(dims, stageSize, frame, cameraView)
+      setGlobeInitialOrientation(geoToOrientation(stageSize, frame, geo))
+    }
+    setViewMode('globe')
+  }
+
+  const enterMapView = () => {
+    if (viewMode === 'map') {
+      return
+    }
+    const image = imageRef.current
+    const orientation = globeExportRef.current?.getOrientation()
+    const frame = frameRect ?? computeExportFrame(stageSize.width, stageSize.height)
+    if (image && orientation && stageSize.width > 1 && stageSize.height > 1) {
+      const dims = { naturalHeight: image.naturalHeight, naturalWidth: image.naturalWidth }
+      const geo = orientationToGeo(stageSize, frame, orientation)
+      const nextView = geoToView(dims, stageSize, frame, cameraView.stretchX, cameraView.stretchY, geo)
+      setCameraView(nextView)
+      setRenderedCameraView(nextView)
+    }
+    setViewMode('map')
   }
 
   const handleWheel = (event: React.WheelEvent<HTMLDivElement>) => {
@@ -943,20 +1303,21 @@ function App() {
         return
       }
 
+      const liveInspectView = inspectViewRef.current
       const rect = stage.getBoundingClientRect()
       const centerX = rect.width / 2
       const centerY = rect.height / 2
-      const nextZoom = clamp(inspectView.zoom * (event.deltaY > 0 ? 0.88 : 1.14), 0.2, 8)
+      const nextZoom = clamp(liveInspectView.zoom * (event.deltaY > 0 ? 0.88 : 1.14), 0.2, 8)
       const stageX = event.clientX - rect.left
       const stageY = event.clientY - rect.top
-      const worldX = (stageX - centerX - inspectView.offsetX) / inspectView.zoom
-      const worldY = (stageY - centerY - inspectView.offsetY) / inspectView.zoom
+      const worldX = (stageX - centerX - liveInspectView.offsetX) / liveInspectView.zoom
+      const worldY = (stageY - centerY - liveInspectView.offsetY) / liveInspectView.zoom
 
-      setInspectView({
+      applyLiveInspectView({
         offsetX: stageX - centerX - worldX * nextZoom,
         offsetY: stageY - centerY - worldY * nextZoom,
-        stretchX: inspectView.stretchX,
-        stretchY: inspectView.stretchY,
+        stretchX: liveInspectView.stretchX,
+        stretchY: liveInspectView.stretchY,
         zoom: nextZoom,
       })
       return
@@ -974,8 +1335,9 @@ function App() {
       width: stageRect.width,
       height: stageRect.height,
     }
-    const point = imagePointFromScreen(screenX, screenY, stageSize, image, cameraView)
-    const nextZoom = clamp(cameraView.zoom * (event.deltaY > 0 ? 0.88 : 1.14), 0.05, 20)
+    const liveCameraView = cameraViewRef.current
+    const point = imagePointFromScreen(screenX, screenY, stageSize, image, liveCameraView)
+    const nextZoom = clamp(liveCameraView.zoom * (event.deltaY > 0 ? 0.88 : 1.14), 0.05, 20)
     const nextOffset = screenOffsetForImagePoint(
       point.x,
       point.y,
@@ -984,15 +1346,15 @@ function App() {
       stageSize,
       image,
       nextZoom,
-      cameraView.stretchX,
-      cameraView.stretchY,
+      liveCameraView.stretchX,
+      liveCameraView.stretchY,
     )
 
-    setCameraView({
+    applyLiveCameraView({
       offsetX: nextOffset.offsetX,
       offsetY: nextOffset.offsetY,
-      stretchX: cameraView.stretchX,
-      stretchY: cameraView.stretchY,
+      stretchX: liveCameraView.stretchX,
+      stretchY: liveCameraView.stretchY,
       zoom: nextZoom,
     })
   }
@@ -1004,9 +1366,9 @@ function App() {
 
     event.currentTarget.setPointerCapture(event.pointerId)
     draggingRef.current = {
-      cameraView,
+      cameraView: cameraViewRef.current,
       editorMode,
-      inspectView,
+      inspectView: inspectViewRef.current,
       startX: event.clientX,
       startY: event.clientY,
     }
@@ -1022,7 +1384,7 @@ function App() {
     const deltaY = event.clientY - drag.startY
 
     if (drag.editorMode === 'navigate') {
-      setInspectView({
+      applyLiveInspectView({
         ...drag.inspectView,
         offsetX: drag.inspectView.offsetX + deltaX,
         offsetY: drag.inspectView.offsetY + deltaY,
@@ -1030,14 +1392,20 @@ function App() {
       return
     }
 
-    setCameraView({
+    applyLiveCameraView({
       ...drag.cameraView,
-      offsetX: drag.cameraView.offsetX + deltaX / inspectView.zoom,
-      offsetY: drag.cameraView.offsetY + deltaY / inspectView.zoom,
+      offsetX: drag.cameraView.offsetX + deltaX / inspectViewRef.current.zoom,
+      offsetY: drag.cameraView.offsetY + deltaY / inspectViewRef.current.zoom,
     })
   }
 
   const stopDragging = () => {
+    const drag = draggingRef.current
+    if (drag?.editorMode === 'navigate') {
+      applyLiveInspectView(inspectViewRef.current, true)
+    } else if (drag) {
+      applyLiveCameraView(cameraViewRef.current, true)
+    }
     draggingRef.current = null
   }
 
@@ -1293,7 +1661,7 @@ function App() {
             <button
               className={viewMode === 'map' ? 'active' : ''}
               type="button"
-              onClick={() => setViewMode('map')}
+              onClick={enterMapView}
             >
               <Map size={17} />
               2D
@@ -1301,7 +1669,7 @@ function App() {
             <button
               className={viewMode === 'globe' ? 'active' : ''}
               type="button"
-              onClick={() => setViewMode('globe')}
+              onClick={enterGlobeView}
             >
               <Globe2 size={17} />
               Globe
@@ -1395,19 +1763,28 @@ function App() {
           onWheel={handleWheel}
           ref={stageRef}
         >
-          <div className="viewer-layer" style={{ transform: viewerTransform }}>
+          <div className="viewer-layer" ref={viewerLayerRef} style={{ transform: viewerTransform }}>
             {viewMode === 'map' ? (
-              <canvas
-                ref={canvasRef}
-                aria-label="Map editor canvas"
-                className="map-canvas"
-                style={mapCanvasStyle}
-              />
+              <div className="map-render-layer" style={{ filter: mapAdjustmentFilter }}>
+                <div
+                  className="water-layer"
+                  style={{ backgroundColor: seaDisplayColor }}
+                />
+                <canvas
+                  ref={canvasRef}
+                  aria-label="Map editor canvas"
+                  className="map-canvas"
+                  style={{ transformOrigin: '0 0' }}
+                />
+              </div>
             ) : (
               <GlobeView
+                adjustmentFilter={mapAdjustmentFilter}
                 controlsEnabled={editorMode === 'camera'}
-                imageUrl={globeTextureUrl ?? imageUrl}
+                initialOrientation={globeInitialOrientation}
                 ref={globeExportRef}
+                textureSource={worldTextureSource}
+                waterColor={seaDisplayColor}
               />
             )}
             {frameStyle && <div className="export-frame" style={frameStyle} />}
@@ -1502,7 +1879,7 @@ function App() {
             <input
               type="color"
               value={water.color}
-              onChange={(event) => setWater((current) => ({ ...current, color: event.target.value }))}
+              onInput={(event) => updateWaterColor(event.currentTarget.value)}
             />
           </label>
           <label>
@@ -1525,10 +1902,12 @@ function App() {
               min="0"
               step="1"
               type="range"
-              value={water.coastFeather}
-              onChange={(event) =>
-                setWater((current) => ({ ...current, coastFeather: Number(event.target.value) }))
-              }
+              value={coastBlurDraft}
+              onBlur={(event) => commitCoastBlur(Number(event.currentTarget.value))}
+              onChange={(event) => setCoastBlurDraft(Number(event.target.value))}
+              onKeyUp={(event) => commitCoastBlur(Number(event.currentTarget.value))}
+              onPointerCancel={(event) => commitCoastBlur(Number(event.currentTarget.value))}
+              onPointerUp={(event) => commitCoastBlur(Number(event.currentTarget.value))}
             />
           </label>
           <label>
@@ -1538,10 +1917,12 @@ function App() {
               min="0"
               step="0.01"
               type="range"
-              value={water.reveal}
-              onChange={(event) =>
-                setWater((current) => ({ ...current, reveal: Number(event.target.value) }))
-              }
+              value={shallowRevealDraft}
+              onBlur={(event) => commitShallowReveal(Number(event.currentTarget.value))}
+              onChange={(event) => setShallowRevealDraft(Number(event.target.value))}
+              onKeyUp={(event) => commitShallowReveal(Number(event.currentTarget.value))}
+              onPointerCancel={(event) => commitShallowReveal(Number(event.currentTarget.value))}
+              onPointerUp={(event) => commitShallowReveal(Number(event.currentTarget.value))}
             />
           </label>
         </section>

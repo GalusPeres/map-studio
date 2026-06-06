@@ -241,12 +241,22 @@ button:hover {
 }
 
 .map-canvas,
-.globe-stage {
+.globe-stage,
+.water-layer,
+.map-render-layer {
   display: block;
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
+}
+
+.water-layer {
+  pointer-events: none;
+}
+
+.map-render-layer {
+  pointer-events: none;
 }
 
 .map-canvas {
@@ -279,6 +289,12 @@ button:hover {
 
 .globe-stage {
   background: radial-gradient(circle at 50% 50%, #172223 0%, #0c1012 70%);
+}
+
+.globe-stage canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 
 .empty-state {

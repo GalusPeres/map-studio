@@ -1,8 +1,8 @@
 import type { FeatureCollection, Geometry } from 'geojson'
 import { feature, mesh } from 'topojson-client'
 import type { GeometryCollection, Topology } from 'topojson-specification'
-import countriesAtlas from 'world-atlas/countries-50m.json'
-import landAtlas from 'world-atlas/land-50m.json'
+import countriesAtlas from 'world-atlas/countries-10m.json'
+import landAtlas from 'world-atlas/land-10m.json'
 import lakesPreviewPathData from '../data/lakesPreview10m.path.json'
 
 type PathChunkPayload = {
